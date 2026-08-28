@@ -40,4 +40,17 @@ type Manager interface {
 	GetLoadedAppnetVersion() (string, error)
 	GetCapabilitiesForAppnetInterfaceVersion(appnetVersion string) ([]string, error)
 	GetAppnetContainerTarballDir() string
+
+	// UpdateHostsFileSelfRecordBridge completes a bridge-mode hosts file with the
+	// container's own hostname record once its pause container has an address.
+	// Only bridge mode needs this: in awsvpc the task ENI address is known before
+	// any container is created.
+	UpdateHostsFileSelfRecordBridge(
+		task *apitask.Task,
+		pauseContainerName string,
+		pauseDockerID string,
+		ipv4Addr string,
+		ipv6Addr string,
+		instanceIPCompatibility ipcompatibility.IPCompatibility,
+	) error
 }

@@ -64,6 +64,20 @@ func (m *MockManager) AugmentInstanceContainer(arg0 *task.Task, arg1 *container.
 	return ret0
 }
 
+// UpdateHostsFileSelfRecordBridge mocks base method.
+func (m *MockManager) UpdateHostsFileSelfRecordBridge(arg0 *task.Task, arg1, arg2, arg3, arg4 string, arg5 ipcompatibility.IPCompatibility) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateHostsFileSelfRecordBridge", arg0, arg1, arg2, arg3, arg4, arg5)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// UpdateHostsFileSelfRecordBridge indicates an expected call of UpdateHostsFileSelfRecordBridge.
+func (mr *MockManagerMockRecorder) UpdateHostsFileSelfRecordBridge(arg0, arg1, arg2, arg3, arg4, arg5 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateHostsFileSelfRecordBridge", reflect.TypeOf((*MockManager)(nil).UpdateHostsFileSelfRecordBridge), arg0, arg1, arg2, arg3, arg4, arg5)
+}
+
 // AugmentInstanceContainer indicates an expected call of AugmentInstanceContainer.
 func (mr *MockManagerMockRecorder) AugmentInstanceContainer(arg0, arg1, arg2 interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()

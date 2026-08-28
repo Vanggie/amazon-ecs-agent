@@ -28,6 +28,7 @@ import (
 	apitask "github.com/aws/amazon-ecs-agent/agent/api/task"
 	"github.com/aws/amazon-ecs-agent/agent/config"
 	"github.com/aws/amazon-ecs-agent/agent/dockerclient/dockerapi"
+	"github.com/aws/amazon-ecs-agent/agent/engine/serviceconnect/hostsfile"
 	"github.com/aws/amazon-ecs-agent/agent/taskresource"
 	"github.com/aws/amazon-ecs-agent/agent/utils/loader"
 	apicontainerrestart "github.com/aws/amazon-ecs-agent/ecs-agent/api/container/restart"
@@ -194,6 +195,11 @@ func getBindMountMapping(hostDir, containerDir string) string {
 }
 
 var mkdirAllAndChown = defaultMkdirAllAndChown
+
+// chownFile is indirected for the same reason as mkdirAllAndChown: the agent runs
+// as root in production and can hand the file to the AppNet UID, but unit tests
+// run unprivileged and cannot chown.
+var chownFile = os.Chown
 
 func defaultMkdirAllAndChown(path string, perm fs.FileMode, uid, gid int) error {
 	_, err := os.Stat(path)
@@ -366,17 +372,69 @@ func (m *manager) AugmentTaskContainer(
 	instanceIPCompatibility ipcompatibility.IPCompatibility,
 ) error {
 	var err error
-	// Add SC VIPs to pause container's known hosts
-	if container.Type == apicontainer.ContainerCNIPause {
-		hostConfig.ExtraHosts = append(hostConfig.ExtraHosts,
-			DNSConfigToDockerExtraHostsFormat(task.ServiceConnectConfig.DNSConfig)...)
-	}
 	if container == task.GetServiceConnectContainer() {
 		err = m.augmentAgentContainer(task, container, hostConfig, instanceIPCompatibility)
 	}
 	if err != nil {
 		return dockerapi.CannotCreateContainerError{FromError: err}
 	}
+	// Provision /etc/hosts as a bind mount to a host-side file instead of letting
+	// dockerd generate it from --add-host. dockerd writes that file exactly once
+	// at container creation, which makes it impossible to add Service Connect DNS
+	// entries to an already-running task; a bind mounted file can be rewritten in
+	// place by the SC Agent, which is what dynamic discovery needs.
+	//
+	// Deliberately last: this touches the filesystem, so it must not run before
+	// the validation above, both to avoid staging files for a container that will
+	// fail to start and to keep pre-existing error messages taking precedence.
+	if err := m.initHostsFileMount(task, container, hostConfig, instanceIPCompatibility); err != nil {
+		return dockerapi.CannotCreateContainerError{FromError: err}
+	}
+	return nil
+}
+
+// initHostsFileMount stages the task's hosts file on the host and bind mounts it
+// into the container at /etc/hosts.
+//
+// Taking ownership of the file means dockerd contributes nothing to it, so
+// everything it used to write has to be reproduced: the localhost boilerplate,
+// the task definition's extraHosts, and the container's own hostname record. See
+// hostsfile_linux.go for the content model.
+func (m *manager) initHostsFileMount(
+	task *apitask.Task, container *apicontainer.Container, hostConfig *dockercontainer.HostConfig,
+	instanceIPCompatibility ipcompatibility.IPCompatibility,
+) error {
+	scopeKey, err := m.hostsScopeKeyForContainer(task, container)
+	if err != nil {
+		return err
+	}
+	if scopeKey == "" {
+		// Container does not participate (SC Agent, relay, managed daemon).
+		return nil
+	}
+
+	spec := buildHostsFileSpec(task, scopeKey)
+	hostsPathHost, err := m.stageHostsFile(scopeKey, spec)
+	if err != nil {
+		return err
+	}
+
+	// extraHosts are now written into the file we own, so they must not also be
+	// handed to dockerd. Leaving them set would be ignored for containers that
+	// join an existing sandbox, but would make dockerd generate a competing file
+	// for the pause container.
+	hostConfig.ExtraHosts = nil
+	// Mounted read-write to match dockerd, which lets a container edit its own
+	// /etc/hosts. As today, the file is shared across the network namespace, so an
+	// edit is visible to task peers.
+	hostConfig.Binds = append(hostConfig.Binds,
+		getBindMountMapping(hostsPathHost, hostsfile.PathContainer))
+
+	logger.Debug("Bind mounted Service Connect hosts file", logger.Fields{
+		field.TaskID:    task.GetID(),
+		field.Container: container.Name,
+		"hostPath":      hostsPathHost,
+	})
 	return nil
 }
 

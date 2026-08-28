@@ -1295,6 +1295,13 @@ func TestContainersWithServiceConnect_BridgeMode(t *testing.T) {
 
 	// For both pause containers
 	serviceConnectManager.EXPECT().AugmentTaskContainer(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(2)
+	// Once each SC pause container has an address, the agent completes its bind
+	// mounted /etc/hosts with the hostname -> IP record dockerd used to append on
+	// endpoint join. Bridge mode is the only mode that needs this, because the
+	// address is not known until the pause container starts.
+	serviceConnectManager.EXPECT().UpdateHostsFileSelfRecordBridge(
+		gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(nil).AnyTimes()
 	dockerClient.EXPECT().APIVersion().Return(defaultDockerClientAPIVersion, nil).Times(2)
 
 	internalCreate, internalStart, _, _ := setupMockSCPauseContainer("internalecspause-sleep5", sleepPauseContainerID, containerPid, containerNetNS, dockerClient,

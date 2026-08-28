@@ -971,6 +971,8 @@ func (engine *DockerTaskEngine) deleteTask(task *apitask.Task) {
 
 	if task.IsServiceConnectEnabled() {
 		serviceconnectConfig := task.GetServiceConnectRuntimeConfig()
+		// This also removes the bind mounted hosts files staged for the task,
+		// which live under the same per-task directory.
 		if err := removeAll(filepath.Dir(serviceconnectConfig.AdminSocketPath)); err != nil {
 			logger.Warn("Unable to remove service-connect UDS bind mount path for task", logger.Fields{
 				field.TaskID: tID,
@@ -2422,6 +2424,33 @@ func (engine *DockerTaskEngine) startContainer(task *apitask.Task, container *ap
 			}
 		}
 		task.PopulateServiceConnectNetworkConfig(ipv4Addr, ipv6Addr)
+	}
+
+	// Complete the task's bind mounted hosts file with this pause container's
+	// hostname -> IP record, the one dockerd used to append on endpoint join.
+	//
+	// This deliberately covers EVERY pause container in a bridge-mode SC task, not
+	// just the Service Connect Agent's. IsContainerServiceConnectPause matches only
+	// the SC Agent's pause container, but a bridge task has one pause container per
+	// application container, and each needs its own record. Doing it here is safe
+	// because an application container is ordered after its pause container and has
+	// not started yet, so it cannot observe the intermediate state.
+	//
+	// A failure is logged rather than failing the container: a missing self record
+	// degrades name resolution for that container but is not worth taking the whole
+	// task down for.
+	if task.IsServiceConnectEnabled() && task.IsNetworkModeBridge() &&
+		container.Type == apicontainer.ContainerCNIPause {
+		ipv4Addr, ipv6Addr := getBridgeModeContainerIP(dockerContainerMD.NetworkSettings)
+		if err := engine.serviceconnectManager.UpdateHostsFileSelfRecordBridge(
+			task, container.Name, dockerContainerMD.DockerID, ipv4Addr, ipv6Addr,
+			engine.cfg.InstanceIPCompatibility); err != nil {
+			logger.Error("Failed to write Service Connect hosts file self record", logger.Fields{
+				field.TaskID:    task.GetID(),
+				field.Container: container.Name,
+				field.Error:     err,
+			})
+		}
 	}
 
 	return dockerContainerMD
