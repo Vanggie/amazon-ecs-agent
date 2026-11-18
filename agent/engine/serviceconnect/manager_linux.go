@@ -18,9 +18,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	apicontainer "github.com/aws/amazon-ecs-agent/agent/api/container"
@@ -134,6 +136,9 @@ type manager struct {
 
 	ecsClient            ecs.ECSClient
 	containerInstanceARN string
+
+	// relayEndpointOverride is a validated https URL, or "" for the discovered endpoint.
+	relayEndpointOverride string
 }
 
 func NewManager() Manager {
@@ -153,7 +158,34 @@ func NewManager() Manager {
 		logPathECSAgentRoot: fmt.Sprintf(defaultECSAgentLogPathForSC, getECSAgentLogPathContainer()),
 
 		agentContainerImageName: defaultAgentContainerImageName,
+		relayEndpointOverride:   parseRelayEndpointOverride(os.Getenv(relayEndpointOverrideENV)),
 	}
+}
+
+// relayEndpointOverrideENV, when set in the ECS Agent's environment (/etc/ecs/ecs.config), replaces the
+// Service Connect xDS endpoint that DiscoverPollEndpoint returns for the relay. Demo-only; https URLs only.
+const relayEndpointOverrideENV = "ECS_SC_XDS_ENDPOINT_OVERRIDE"
+
+// managementPortENV is the SC Agent variable that sets the relay's upstream (EMS) port.
+const managementPortENV = "APPNET_MANAGEMENT_PORT"
+
+// parseRelayEndpointOverride returns the override if it is an https URL with a host and an optional port and
+// nothing else; otherwise it logs and returns "".
+func parseRelayEndpointOverride(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		logger.Error("Ignoring invalid Service Connect xDS endpoint override; expected https://host[:port]", logger.Fields{
+			"env":   relayEndpointOverrideENV,
+			"value": raw,
+		})
+		return ""
+	}
+	return strings.TrimSuffix(raw, "/")
 }
 
 func (m *manager) SetECSClient(client ecs.ECSClient, containerInstanceARN string) {
@@ -306,7 +338,14 @@ func (m *manager) initAgentEnvironment(container *apicontainer.Container) {
 
 func (m *manager) initRelayEnvironment(cfg *config.Config, container *apicontainer.Container) {
 	endpoint := fmt.Sprintf("https://ecs-sc.%s.api.aws", cfg.AWSRegion)
-	if m.ecsClient != nil {
+	if m.relayEndpointOverride != "" {
+		endpoint = m.relayEndpointOverride
+		logger.Warn("Using Service Connect xDS endpoint override for the relay", logger.Fields{
+			field.ManagedAgent: "service-connect",
+			"env":              relayEndpointOverrideENV,
+			"endpoint":         endpoint,
+		})
+	} else if m.ecsClient != nil {
 		discoveredEndpoint, err := m.ecsClient.DiscoverServiceConnectEndpoint(m.containerInstanceARN)
 		if err != nil {
 			logger.Error("Failed to retrieve service connect endpoint from DiscoverPollEndpoint, failing back to default", logger.Fields{
@@ -318,6 +357,15 @@ func (m *manager) initRelayEnvironment(cfg *config.Config, container *apicontain
 			endpoint = discoveredEndpoint
 		}
 	}
+	// The SC Agent derives the relay's upstream host from the endpoint by stripping only the scheme, and takes the
+	// port from APPNET_MANAGEMENT_PORT (default 443). So a port in the override must go into that variable.
+	managementPort := ""
+	if m.relayEndpointOverride != "" {
+		if u, err := url.Parse(endpoint); err == nil && u.Port() != "" {
+			managementPort = u.Port()
+			endpoint = u.Scheme + "://" + u.Hostname()
+		}
+	}
 	scEnv := map[string]string{
 		m.statusENV:                         filepath.Join(m.statusPathContainer, m.statusFileName),
 		upstreamENV:                         filepath.Join(m.relayPathContainer, m.relayFileName),
@@ -327,6 +375,9 @@ func (m *manager) initRelayEnvironment(cfg *config.Config, container *apicontain
 		relayEnableENV:                      relayEnableOn,
 		m.endpointENV:                       endpoint,
 		defaultAppnetEnvoyLogDestinationENV: m.logPathContainer,
+	}
+	if managementPort != "" {
+		scEnv[managementPortENV] = managementPort
 	}
 	fipsEnabled := config.IsFIPSEnabled()
 	if fipsEnabled {
